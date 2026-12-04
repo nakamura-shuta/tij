@@ -164,3 +164,70 @@ fn test_git_fetch_updates_bookmarks() {
         "main@origin should point to updated commit"
     );
 }
+
+/// Names of the branches in a bare remote (`git branch --list`).
+fn remote_branch_names(remote: &RemoteRepo) -> Vec<String> {
+    let output = std::process::Command::new("git")
+        .args(["branch", "--list", "--format=%(refname:short)"])
+        .current_dir(remote.url())
+        .output()
+        .expect("failed to run `git branch --list` in the bare remote");
+    assert!(
+        output.status.success(),
+        "`git branch --list` failed in the bare remote: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `git.confirm-before-push = "always"` (jj 0.48+) makes jj ask
+/// `Continue? (yN):` before pushing. tij runs jj with stdin closed, so jj
+/// reads EOF as "no", prints `Aborting; nothing was changed.` and exits **0**.
+/// tij used to report that as "Pushed bookmark: main" although nothing
+/// reached the remote. Invariant pinned here: `Ok` ⇔ the bookmark is on the
+/// remote. Version-independent: on jj < 0.48 the key is ignored, the push
+/// goes through, and both sides of the `⇔` are true.
+#[test]
+fn test_git_push_ok_only_when_bookmark_reached_remote() {
+    skip_if_no_jj!();
+    let remote = RemoteRepo::new_bare();
+    let repo = TestRepo::with_remote(&remote);
+    repo.write_file("README.md", "# Hello");
+    repo.jj(&["describe", "-m", "Initial commit"]);
+    repo.jj(&["bookmark", "create", "main", "-r", "@"]);
+    repo.jj(&[
+        "config",
+        "set",
+        "--repo",
+        "git.confirm-before-push",
+        "always",
+    ]);
+
+    let executor = JjExecutor::with_repo_path(repo.path());
+    let result = executor.git_push_bookmark("main");
+    let pushed = remote_branch_names(&remote).contains(&"main".to_string());
+
+    assert_eq!(
+        result.is_ok(),
+        pushed,
+        "push reported {:?} but bookmark on remote = {}",
+        result,
+        pushed
+    );
+    if let Err(e) = result {
+        let msg = e.to_string();
+        assert!(
+            msg.contains("Aborting; nothing was changed."),
+            "jj's own abort line must survive into the error: {msg}"
+        );
+        assert!(
+            msg.contains("git.confirm-before-push"),
+            "the error must name the setting that caused it: {msg}"
+        );
+    }
+}

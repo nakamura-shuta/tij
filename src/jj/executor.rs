@@ -121,6 +121,28 @@ fn recorded_error(stderr: &str) -> String {
     stderr.trim_end().to_string()
 }
 
+/// Line jj prints when a confirmation prompt is answered "no".
+///
+/// tij runs jj with stdin closed, so any prompt reads EOF, which jj takes as
+/// "no". Measured against jj 0.48 with `git.confirm-before-push = "always"`:
+/// stderr is `Continue? (yN): n` + this line, and the exit code is **0**.
+const ABORTED_PROMPT_MARKER: &str = "Aborting; nothing was changed.";
+
+/// Appended to jj's stderr when [`ABORTED_PROMPT_MARKER`] turns a "successful"
+/// exit into an error, so the banner says why and how to get out.
+const ABORTED_PROMPT_HINT: &str = "Hint: tij cannot answer jj's confirmation prompts. \
+     If `git.confirm-before-push` is set, push from a terminal or set it to \"never\" \
+     (tij already asks before pushing).";
+
+/// A zero-exit run whose stderr says jj aborted at a prompt did nothing, so
+/// it must not be reported as a success. Returns the stderr to report
+/// (jj's text plus [`ABORTED_PROMPT_HINT`]), or `None` for a real success.
+fn aborted_prompt_stderr(stderr: &str) -> Option<String> {
+    stderr
+        .contains(ABORTED_PROMPT_MARKER)
+        .then(|| format!("{}\n{}", stderr.trim_end(), ABORTED_PROMPT_HINT))
+}
+
 /// Exit code `jj resolve --list` uses for "this revision has no conflicts".
 ///
 /// Measured against jj 0.44: no conflicts (with or without `-r`, with or
@@ -359,6 +381,13 @@ impl JjExecutor {
         };
 
         if output.status.success() {
+            if let Some(stderr) = aborted_prompt_stderr(&String::from_utf8_lossy(&output.stderr)) {
+                self.capture(args, kind, started, false, Some(recorded_error(&stderr)));
+                return Err(JjError::CommandFailed {
+                    stderr,
+                    exit_code: 0,
+                });
+            }
             let seq = self.capture(args, kind, started, true, None);
             Ok(RunResult {
                 output: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -1901,6 +1930,38 @@ mod tests {
         // Empty stderr keeps recording as an empty string (renders as no
         // error line), matching the pre-full-stderr behaviour.
         assert_eq!(recorded_error(""), "");
+    }
+
+    // =====================================================================
+    // Aborted prompt: exit 0 + "Aborting; nothing was changed." is a failure
+    // =====================================================================
+
+    #[test]
+    fn aborted_confirm_before_push_is_reported_with_hint() {
+        // Exact jj 0.48 stderr for `git.confirm-before-push = "always"`, stdin closed.
+        let stderr = "Changes to push to origin:\n  bookmark: main [add to 4ae6661aa86e]\n\
+                      Continue? (yN): n\nAborting; nothing was changed.\n";
+        let reported = aborted_prompt_stderr(stderr).expect("abort must be detected");
+        assert!(reported.contains("Aborting; nothing was changed."));
+        assert!(reported.contains("bookmark: main"), "jj's own text is kept");
+        assert!(
+            reported.ends_with(ABORTED_PROMPT_HINT),
+            "hint goes last, after one newline: {reported:?}"
+        );
+        assert!(!reported.contains("\n\n"), "no blank row before the hint");
+    }
+
+    #[test]
+    fn ordinary_success_stderr_is_not_an_abort() {
+        assert_eq!(aborted_prompt_stderr(""), None);
+        assert_eq!(
+            aborted_prompt_stderr("Changes to push to origin:\n  bookmark: main [add to abc]\n"),
+            None
+        );
+        assert_eq!(
+            aborted_prompt_stderr("Warning: Moving bookmarks backwards or sideways: bm\n"),
+            None
+        );
     }
 
     // =====================================================================
