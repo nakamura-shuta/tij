@@ -265,7 +265,8 @@ fn test_tag_push_exact_does_not_blast_sibling_tag() {
     let exact_remote = RemoteRepo::new_bare();
     let exact_repo = repo_with_commit(&exact_remote);
     exact_repo.jj(&["tag", "set", "v1.0", "-r", "@"]);
-    exact_repo.jj(&["tag", "set", "v1.1", "-r", "@"]);
+    // `@-`: tagging @ moved @ to a new child (see part B).
+    exact_repo.jj(&["tag", "set", "v1.1", "-r", "@-"]);
     exact_repo.jj(&["git", "push", "--tag", "exact:v1.0"]);
 
     assert_eq!(
@@ -284,10 +285,14 @@ fn test_tag_push_exact_does_not_blast_sibling_tag() {
     );
 
     // B: the same setup with a bare pattern takes the sibling along.
+    // Tagging @ makes it immutable, so jj moves @ to a new empty child: the
+    // second tag must target `@-` to land on the same described commit. With
+    // `-r @` it lands on the undescribed child, which jj >= 0.48 refuses to
+    // push ("Won't push commit … since it has no description").
     let glob_remote = RemoteRepo::new_bare();
     let glob_repo = repo_with_commit(&glob_remote);
     glob_repo.jj(&["tag", "set", "v1.0", "-r", "@"]);
-    glob_repo.jj(&["tag", "set", "v1.1", "-r", "@"]);
+    glob_repo.jj(&["tag", "set", "v1.1", "-r", "@-"]);
     glob_repo.jj(&["git", "push", "--tag", "v1.*"]);
 
     assert_eq!(
